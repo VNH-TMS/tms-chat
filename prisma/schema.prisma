@@ -35,7 +35,7 @@ model ChatRoom {
   members  ChatRoomMember[]
   messages ChatMessage[]
 
-  @@index([groupId], map: "idx_chat_rooms_group_id")
+  @@unique([groupId], map: "uq_chat_rooms_group_id")
   @@index([createdBy], map: "idx_chat_rooms_created_by")
   @@index([roomType], map: "idx_chat_rooms_room_type")
   @@index([createdAt(sort: Desc)], map: "idx_chat_rooms_created_at")

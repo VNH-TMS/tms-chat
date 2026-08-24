@@ -8,7 +8,8 @@ import {
   Post,
   Query,
 } from '@nestjs/common';
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac } from 'node:crypto';
+import { ChatGateway } from './chat.gateway';
 import { AuthenticatedUser, ChatService } from './chat.service';
 
 interface CreateRoomBody {
@@ -22,7 +23,10 @@ interface CreateMessageBody {
 
 @Controller('api/chat')
 export class ChatController {
-  constructor(private readonly chatService: ChatService) {}
+  constructor(
+    private readonly chatService: ChatService,
+    private readonly chatGateway: ChatGateway,
+  ) {}
 
   @Get('rooms')
   listRooms(@Headers() headers: Record<string, string | string[] | undefined>) {
@@ -64,10 +68,11 @@ export class ChatController {
     @Body() body: CreateMessageBody,
   ) {
     const message = await this.chatService.createMessage(
-      this.userFromHeaders(headers).id,
+      this.userFromHeaders(headers),
       roomId,
       body?.content,
     );
+    this.chatGateway.broadcastMessage(message);
     return message;
   }
 
@@ -82,32 +87,6 @@ export class ChatController {
       .update(payload)
       .digest('hex');
     return { ticket: `${payload}:${signature}`, expiresAt };
-  }
-
-  static verifySocketTicket(ticket: unknown, secret: string): AuthenticatedUser | null {
-    if (typeof ticket !== 'string') return null;
-    const parts = ticket.split(':');
-    if (parts.length < 4) return null;
-    const signature = parts.pop();
-    const expiresAtRaw = parts.pop();
-    const name = parts.pop();
-    const id = parts.pop();
-    if (!id || !name || !expiresAtRaw || !signature) return null;
-
-    const expiresAt = Number(expiresAtRaw);
-    if (!Number.isFinite(expiresAt) || expiresAt < Date.now()) return null;
-
-    const payload = `${id}:${name}:${expiresAtRaw}`;
-    const expected = createHmac('sha256', secret).update(payload).digest('hex');
-    const receivedBuffer = Buffer.from(signature);
-    const expectedBuffer = Buffer.from(expected);
-    if (
-      receivedBuffer.length !== expectedBuffer.length ||
-      !timingSafeEqual(receivedBuffer, expectedBuffer)
-    ) {
-      return null;
-    }
-    return { id, name };
   }
 
   private userFromHeaders(
@@ -129,7 +108,9 @@ export class ChatController {
   private ticketSecret(): string {
     const secret = process.env.CHAT_SOCKET_TICKET_SECRET;
     if (!secret || secret.length < 32) {
-      throw new BadRequestException('Chat socket ticket service is not configured');
+      throw new BadRequestException(
+        'Chat socket ticket service is not configured',
+      );
     }
     return secret;
   }

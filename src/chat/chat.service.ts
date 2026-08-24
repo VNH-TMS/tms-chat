@@ -33,6 +33,7 @@ export interface MessageResponse {
   id: string;
   roomId: string;
   senderId: string;
+  senderName: string | null;
   content: string;
   messageType: string;
   isEdited: boolean;
@@ -135,24 +136,32 @@ export class ChatService {
       ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
     });
     const hasMore = rows.length > safeLimit;
-    const messages = rows.slice(0, safeLimit).reverse().map(this.toMessageResponse);
+    const messages = rows
+      .slice(0, safeLimit)
+      .reverse()
+      .map(this.toMessageResponse);
     return {
       messages,
-      nextCursor: hasMore ? rows[safeLimit - 1]?.id ?? null : null,
+      nextCursor: hasMore ? (rows[safeLimit - 1]?.id ?? null) : null,
     };
   }
 
   async createMessage(
-    userId: string,
+    user: AuthenticatedUser,
     roomId: string,
     content: unknown,
   ): Promise<MessageResponse> {
-    await this.requireActiveMember(userId, roomId);
+    await this.requireActiveMember(user.id, roomId);
     const safeContent = this.requireText(content, 'Message', 4000);
 
     const message = await this.prisma.$transaction(async (tx) => {
       const created = await tx.chatMessage.create({
-        data: { roomId, senderId: userId, content: safeContent },
+        data: {
+          roomId,
+          senderId: user.id,
+          senderName: user.name,
+          content: safeContent,
+        },
       });
       await tx.chatRoom.update({
         where: { id: roomId },
@@ -188,14 +197,20 @@ export class ChatService {
     return membership;
   }
 
-  private requireText(value: unknown, label: string, maxLength: number): string {
+  private requireText(
+    value: unknown,
+    label: string,
+    maxLength: number,
+  ): string {
     if (typeof value !== 'string') {
       throw new BadRequestException(`${label} must be a string`);
     }
     const text = value.trim();
     if (!text) throw new BadRequestException(`${label} is required`);
     if (text.length > maxLength) {
-      throw new BadRequestException(`${label} must not exceed ${maxLength} characters`);
+      throw new BadRequestException(
+        `${label} must not exceed ${maxLength} characters`,
+      );
     }
     return text;
   }
@@ -203,7 +218,10 @@ export class ChatService {
   private toRoomResponse(
     room: ChatRoom & {
       _count: { members: number };
-      messages: Pick<ChatMessage, 'id' | 'content' | 'senderId' | 'createdAt'>[];
+      messages: Pick<
+        ChatMessage,
+        'id' | 'content' | 'senderId' | 'createdAt'
+      >[];
     },
   ): RoomResponse {
     const lastMessage = room.messages[0] ?? null;
@@ -224,6 +242,7 @@ export class ChatService {
     id: message.id,
     roomId: message.roomId,
     senderId: message.senderId,
+    senderName: message.senderName,
     content: message.content,
     messageType: message.messageType,
     isEdited: message.isEdited,

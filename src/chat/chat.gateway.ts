@@ -8,7 +8,7 @@ import {
 } from '@nestjs/websockets';
 import { Logger } from '@nestjs/common';
 import type { Server, Socket } from 'socket.io';
-import { ChatController } from './chat.controller';
+import { verifyChatSocketTicket } from './chat-ticket';
 import { AuthenticatedUser, ChatService } from './chat.service';
 
 interface JoinRoomPayload {
@@ -28,7 +28,8 @@ interface TypingPayload {
 @WebSocketGateway({
   namespace: '/chat',
   cors: {
-    origin: process.env.CORS_ORIGIN?.split(',').map((origin) => origin.trim()) ?? '*',
+    origin:
+      process.env.CORS_ORIGIN?.split(',').map((origin) => origin.trim()) ?? '*',
     credentials: true,
   },
 })
@@ -45,7 +46,7 @@ export class ChatGateway implements OnGatewayConnection {
     const ticket = client.handshake.auth?.ticket;
     const user =
       typeof secret === 'string' && secret.length >= 32
-        ? ChatController.verifySocketTicket(ticket, secret)
+        ? verifyChatSocketTicket(ticket, secret)
         : null;
 
     if (!user) {
@@ -86,6 +87,12 @@ export class ChatGateway implements OnGatewayConnection {
     return { ok: true, roomId };
   }
 
+  broadcastMessage(
+    message: Awaited<ReturnType<ChatService['createMessage']>>,
+  ): void {
+    this.server.to(this.roomName(message.roomId)).emit('chat:message', message);
+  }
+
   @SubscribeMessage('chat:send-message')
   async sendMessage(
     @ConnectedSocket() client: Socket,
@@ -96,11 +103,16 @@ export class ChatGateway implements OnGatewayConnection {
     if (!user || !roomId) return { ok: false, error: 'Invalid request' };
 
     try {
-      const message = await this.chatService.createMessage(user.id, roomId, payload?.content);
-      this.server.to(this.roomName(roomId)).emit('chat:message', message);
+      const message = await this.chatService.createMessage(
+        user,
+        roomId,
+        payload?.content,
+      );
+      this.broadcastMessage(message);
       return { ok: true, message };
     } catch (error) {
-      const reason = error instanceof Error ? error.message : 'Unable to send message';
+      const reason =
+        error instanceof Error ? error.message : 'Unable to send message';
       return { ok: false, error: reason };
     }
   }
@@ -134,7 +146,9 @@ export class ChatGateway implements OnGatewayConnection {
     return user;
   }
 
-  private roomIdFrom(payload: JoinRoomPayload | SendMessagePayload | TypingPayload): string | null {
+  private roomIdFrom(
+    payload: JoinRoomPayload | SendMessagePayload | TypingPayload,
+  ): string | null {
     const roomId = payload?.roomId;
     return typeof roomId === 'string' && roomId.trim() ? roomId.trim() : null;
   }

@@ -25,6 +25,7 @@ export interface RoomResponse {
     id: string;
     content: string;
     senderId: string;
+    senderName: string | null;
     createdAt: Date;
   } | null;
 }
@@ -60,6 +61,7 @@ export class ChatService {
                 id: true,
                 content: true,
                 senderId: true,
+                senderName: true,
                 createdAt: true,
               },
             },
@@ -82,7 +84,7 @@ export class ChatService {
           where: { deletedAt: null },
           orderBy: { createdAt: 'desc' },
           take: 1,
-          select: { id: true, content: true, senderId: true, createdAt: true },
+          select: { id: true, content: true, senderId: true, senderName: true, createdAt: true },
         },
       },
     });
@@ -220,7 +222,7 @@ export class ChatService {
       _count: { members: number };
       messages: Pick<
         ChatMessage,
-        'id' | 'content' | 'senderId' | 'createdAt'
+        'id' | 'content' | 'senderId' | 'senderName' | 'createdAt'
       >[];
     },
   ): RoomResponse {

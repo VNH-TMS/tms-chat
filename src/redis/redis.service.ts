@@ -11,10 +11,7 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
   constructor(private configService: ConfigService) {}
 
   async onModuleInit() {
-    const redisUrl = this.configService.get<string>(
-      'REDIS_URL',
-      'redis://localhost:6379',
-    );
+    const redisUrl = this.redisUrl();
 
     this.publisher = new Redis(redisUrl, { maxRetriesPerRequest: 3 });
     this.subscriber = new Redis(redisUrl, { maxRetriesPerRequest: 3 });
@@ -44,6 +41,19 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
 
   getSubscriber(): Redis {
     return this.subscriber;
+  }
+
+  private redisUrl(): string {
+    const configuredUrl = this.configService.get<string>('REDIS_URL');
+    if (configuredUrl) return configuredUrl;
+
+    const host = this.configService.get<string>('REDIS_HOST', 'localhost');
+    const port = this.configService.get<number>('REDIS_PORT', 6379);
+    const database = this.configService.get<number>('REDIS_DB', 0);
+    const password = this.configService.get<string>('REDIS_PASSWORD');
+    const credentials = password ? `:${encodeURIComponent(password)}@` : '';
+
+    return `redis://${credentials}${host}:${port}/${database}`;
   }
 
   async publish(channel: string, message: string): Promise<void> {

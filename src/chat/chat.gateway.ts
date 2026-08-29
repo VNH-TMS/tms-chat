@@ -2,12 +2,15 @@ import {
   ConnectedSocket,
   MessageBody,
   OnGatewayConnection,
+  OnGatewayInit,
   SubscribeMessage,
   WebSocketGateway,
   WebSocketServer,
 } from '@nestjs/websockets';
 import { Logger } from '@nestjs/common';
+import { createAdapter } from '@socket.io/redis-adapter';
 import type { Server, Socket } from 'socket.io';
+import { RedisService } from '../redis/redis.service';
 import { verifyChatSocketTicket } from './chat-ticket';
 import { AuthenticatedUser, ChatService } from './chat.service';
 
@@ -33,13 +36,26 @@ interface TypingPayload {
     credentials: true,
   },
 })
-export class ChatGateway implements OnGatewayConnection {
+export class ChatGateway implements OnGatewayConnection, OnGatewayInit {
   @WebSocketServer()
   server!: Server;
 
   private readonly logger = new Logger(ChatGateway.name);
 
-  constructor(private readonly chatService: ChatService) {}
+  constructor(
+    private readonly chatService: ChatService,
+    private readonly redisService: RedisService,
+  ) {}
+
+  afterInit(server: Server): void {
+    server.adapter(
+      createAdapter(
+        this.redisService.getPublisher().duplicate(),
+        this.redisService.getSubscriber().duplicate(),
+      ),
+    );
+    this.logger.log('Socket.IO Redis adapter configured');
+  }
 
   handleConnection(client: Socket) {
     const secret = process.env.CHAT_SOCKET_TICKET_SECRET;

@@ -47,15 +47,14 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayInit {
     private readonly redisService: RedisService,
   ) {}
 
-  afterInit(server: Server): void {
-    // Use dedicated connections for the Socket.IO adapter.
-    // The publisher can be duplicated safely (never in subscribe mode).
-    // The Socket.IO subscriber is a DEDICATED connection that is
-    // NOT shared with the application-level group event listener.
+  afterInit(): void {
+    // In NestJS v11, the parameter passed to afterInit() is not the raw
+    // Socket.IO Server. Use this.server (decorated with @WebSocketServer())
+    // which IS the raw Server instance.
     const pubClient = this.redisService.getPublisher().duplicate();
     const subClient = this.redisService.getSocketIoSubscriber();
 
-    server.adapter(createAdapter(pubClient, subClient));
+    this.server.adapter(createAdapter(pubClient, subClient));
     this.logger.log('Socket.IO Redis adapter configured');
   }
 

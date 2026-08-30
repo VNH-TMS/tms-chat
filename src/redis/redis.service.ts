@@ -1,13 +1,13 @@
-import { Injectable, OnModuleInit, OnModuleDestroy, Logger } from '@nestjs/common';
+import { Injectable, OnModuleDestroy, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import Redis from 'ioredis';
 
 @Injectable()
-export class RedisService implements OnModuleInit, OnModuleDestroy {
+export class RedisService implements OnModuleDestroy {
   private readonly logger = new Logger(RedisService.name);
 
   /** General-purpose publisher (also used by Socket.IO adapter). */
-  private publisher: Redis;
+  private readonly publisher: Redis;
 
   /**
    * Dedicated subscriber for the Socket.IO Redis adapter.
@@ -16,18 +16,16 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
    * subscriber mode once `.subscribe()` is called, making it
    * unusable for regular commands.
    */
-  private socketIoSubscriber: Redis;
+  private readonly socketIoSubscriber: Redis;
 
   /**
    * Dedicated subscriber for application-level PubSub
    * (group events, etc.). Separate from the Socket.IO adapter
    * subscriber so they don't interfere with each other.
    */
-  private appSubscriber: Redis;
+  private readonly appSubscriber: Redis;
 
-  constructor(private configService: ConfigService) {}
-
-  async onModuleInit() {
+  constructor(private configService: ConfigService) {
     const redisUrl = this.redisUrl();
 
     this.publisher = new Redis(redisUrl, {

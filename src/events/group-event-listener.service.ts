@@ -22,7 +22,8 @@ export class GroupEventListenerService implements OnModuleInit {
   }
 
   private async subscribeToGroupEvents() {
-    const subscriber = this.redis.getSubscriber();
+    // Use the dedicated app subscriber — NOT the Socket.IO subscriber.
+    const subscriber = this.redis.getAppSubscriber();
 
     await subscriber.subscribe('group.created');
     await subscriber.subscribe('group.member.added');

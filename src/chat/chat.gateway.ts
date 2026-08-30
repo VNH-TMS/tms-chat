@@ -48,12 +48,14 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayInit {
   ) {}
 
   afterInit(server: Server): void {
-    server.adapter(
-      createAdapter(
-        this.redisService.getPublisher().duplicate(),
-        this.redisService.getSubscriber().duplicate(),
-      ),
-    );
+    // Use dedicated connections for the Socket.IO adapter.
+    // The publisher can be duplicated safely (never in subscribe mode).
+    // The Socket.IO subscriber is a DEDICATED connection that is
+    // NOT shared with the application-level group event listener.
+    const pubClient = this.redisService.getPublisher().duplicate();
+    const subClient = this.redisService.getSocketIoSubscriber();
+
+    server.adapter(createAdapter(pubClient, subClient));
     this.logger.log('Socket.IO Redis adapter configured');
   }
 

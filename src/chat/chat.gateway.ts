@@ -2,17 +2,14 @@ import {
   ConnectedSocket,
   MessageBody,
   OnGatewayConnection,
-  OnGatewayInit,
   SubscribeMessage,
   WebSocketGateway,
   WebSocketServer,
 } from '@nestjs/websockets';
 import { Logger } from '@nestjs/common';
-import { createAdapter } from '@socket.io/redis-adapter';
 import type { Server, Socket } from 'socket.io';
-import { RedisService } from '../redis/redis.service';
-import { verifyChatSocketTicket } from './chat-ticket';
 import { AuthenticatedUser, ChatService } from './chat.service';
+import { verifyChatSocketTicket } from './chat-ticket';
 
 interface JoinRoomPayload {
   roomId?: unknown;
@@ -36,7 +33,7 @@ interface TypingPayload {
     credentials: true,
   },
 })
-export class ChatGateway implements OnGatewayConnection, OnGatewayInit {
+export class ChatGateway implements OnGatewayConnection {
   @WebSocketServer()
   server!: Server;
 
@@ -44,19 +41,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayInit {
 
   constructor(
     private readonly chatService: ChatService,
-    private readonly redisService: RedisService,
   ) {}
-
-  afterInit(): void {
-    // In NestJS v11, the parameter passed to afterInit() is not the raw
-    // Socket.IO Server. Use this.server (decorated with @WebSocketServer())
-    // which IS the raw Server instance.
-    const pubClient = this.redisService.getPublisher().duplicate();
-    const subClient = this.redisService.getSocketIoSubscriber();
-
-    this.server.adapter(createAdapter(pubClient, subClient));
-    this.logger.log('Socket.IO Redis adapter configured');
-  }
 
   handleConnection(client: Socket) {
     const secret = process.env.CHAT_SOCKET_TICKET_SECRET;

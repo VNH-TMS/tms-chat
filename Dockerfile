@@ -27,4 +27,4 @@ COPY --from=build /app/prisma ./prisma
 
 EXPOSE 3050
 
-CMD ["sh", "-c", "npx prisma migrate deploy && node dist/main.js"]
+CMD ["sh", "-c", "npx prisma migrate deploy && node dist/src/main.js"]

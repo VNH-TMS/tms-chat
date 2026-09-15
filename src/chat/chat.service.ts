@@ -1,8 +1,7 @@
-﻿import {
+import {
   BadRequestException,
   ForbiddenException,
   Injectable,
-  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { ChatMessage, ChatRoom, ChatRoomMember } from '@prisma/client';
@@ -53,7 +52,7 @@ export interface MessageResponse {
 
 @Injectable()
 export class ChatService {
-  constructor(private readonly prisma: PrismaService,private readonly redis: RedisService,private readonly logger: Logger) {}
+  constructor(private readonly prisma: PrismaService) {}
 
   async listRooms(userId: string): Promise<RoomResponse[]> {
     const memberships = await this.prisma.chatRoomMember.findMany({

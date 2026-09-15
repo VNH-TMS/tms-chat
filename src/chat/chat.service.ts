@@ -1,7 +1,8 @@
-import {
+﻿import {
   BadRequestException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { ChatMessage, ChatRoom, ChatRoomMember } from '@prisma/client';
@@ -10,6 +11,12 @@ import { PrismaService } from '../prisma/prisma.service';
 export interface AuthenticatedUser {
   id: string;
   name: string;
+}
+
+export interface ReadReceiptUser {
+  userId: string;
+  userName: string;
+  readAt: Date;
 }
 
 export interface RoomResponse {
@@ -28,6 +35,7 @@ export interface RoomResponse {
     senderName: string | null;
     createdAt: Date;
   } | null;
+  unreadCount: number;
 }
 
 export interface MessageResponse {
@@ -40,11 +48,12 @@ export interface MessageResponse {
   isEdited: boolean;
   editedAt: Date | null;
   createdAt: Date;
+  readBy?: ReadReceiptUser[];
 }
 
 @Injectable()
 export class ChatService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: PrismaService,private readonly redis: RedisService,private readonly logger: Logger) {}
 
   async listRooms(userId: string): Promise<RoomResponse[]> {
     const memberships = await this.prisma.chatRoomMember.findMany({
@@ -71,11 +80,33 @@ export class ChatService {
       orderBy: { room: { updatedAt: 'desc' } },
     });
 
-    return memberships.map(({ room }) => this.toRoomResponse(room));
+    // Calculate unread counts for each room
+    const unreadCounts = await Promise.all(
+      memberships.map(async (membership) => {
+        const count = await this.prisma.chatMessage.count({
+          where: {
+            roomId: membership.roomId,
+            deletedAt: null,
+            senderId: { not: userId },
+            createdAt: { gt: membership.joinedAt },
+            readBy: { none: { userId } },
+          },
+        });
+        return { roomId: membership.roomId, count };
+      }),
+    );
+
+    const unreadMap = new Map(
+      unreadCounts.map(({ roomId, count }) => [roomId, count]),
+    );
+
+    return memberships.map(({ room }) =>
+      this.toRoomResponse(room, unreadMap.get(room.id) ?? 0),
+    );
   }
 
   async getRoom(userId: string, roomId: string): Promise<RoomResponse> {
-    await this.requireActiveMember(userId, roomId);
+    const membership = await this.requireActiveMember(userId, roomId);
     const room = await this.prisma.chatRoom.findUnique({
       where: { id: roomId },
       include: {
@@ -89,7 +120,18 @@ export class ChatService {
       },
     });
     if (!room) throw new NotFoundException('Chat room not found');
-    return this.toRoomResponse(room);
+
+    const unreadCount = await this.prisma.chatMessage.count({
+      where: {
+        roomId,
+        deletedAt: null,
+        senderId: { not: userId },
+        createdAt: { gt: membership.joinedAt },
+        readBy: { none: { userId } },
+      },
+    });
+
+    return this.toRoomResponse(room, unreadCount);
   }
 
   async createCustomRoom(
@@ -136,12 +178,18 @@ export class ChatService {
       orderBy: { createdAt: 'desc' },
       take: safeLimit + 1,
       ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      include: {
+        readBy: {
+          select: { userId: true, userName: true, readAt: true },
+          orderBy: { readAt: 'asc' },
+        },
+      },
     });
     const hasMore = rows.length > safeLimit;
     const messages = rows
       .slice(0, safeLimit)
       .reverse()
-      .map(this.toMessageResponse);
+      .map((msg) => this.toMessageResponse(msg, msg.readBy));
     return {
       messages,
       nextCursor: hasMore ? (rows[safeLimit - 1]?.id ?? null) : null,
@@ -176,6 +224,67 @@ export class ChatService {
 
   async markRoomJoined(userId: string, roomId: string): Promise<void> {
     await this.requireActiveMember(userId, roomId);
+  }
+
+  /**
+   * Mark all unread messages in a room as read by the given user.
+   * Returns the list of message IDs that were newly marked as read,
+   * along with the senders of those messages (so we can notify them).
+   */
+  async markRoomAsRead(
+    user: AuthenticatedUser,
+    roomId: string,
+  ): Promise<{
+    markedMessageIds: string[];
+    affectedSenderIds: string[];
+    reader: ReadReceiptUser;
+  }> {
+    await this.requireActiveMember(user.id, roomId);
+
+    // Find messages in this room that:
+    // 1. Are not sent by this user (don't need to "read" own messages)
+    // 2. Have not been read by this user yet
+    const unreadMessages = await this.prisma.chatMessage.findMany({
+      where: {
+        roomId,
+        deletedAt: null,
+        senderId: { not: user.id },
+        readBy: { none: { userId: user.id } },
+      },
+      select: { id: true, senderId: true },
+    });
+
+    if (unreadMessages.length === 0) {
+      return {
+        markedMessageIds: [],
+        affectedSenderIds: [],
+        reader: { userId: user.id, userName: user.name, readAt: new Date() },
+      };
+    }
+
+    const now = new Date();
+
+    // Create read receipts for all unread messages
+    await this.prisma.chatMessageRead.createMany({
+      data: unreadMessages.map((msg) => ({
+        messageId: msg.id,
+        userId: user.id,
+        userName: user.name,
+        readAt: now,
+      })),
+      skipDuplicates: true,
+    });
+
+    const markedMessageIds = unreadMessages.map((msg) => msg.id);
+    const affectedSenderIds = [
+      ...new Set(unreadMessages.map((msg) => msg.senderId)),
+    ];
+
+    return {
+      markedMessageIds,
+      affectedSenderIds,
+      reader: { userId: user.id, userName: user.name, readAt: now },
+    };
   }
 
   async isRoomMember(userId: string, roomId: string): Promise<boolean> {
@@ -225,6 +334,7 @@ export class ChatService {
         'id' | 'content' | 'senderId' | 'senderName' | 'createdAt'
       >[];
     },
+    unreadCount = 0,
   ): RoomResponse {
     const lastMessage = room.messages[0] ?? null;
     return {
@@ -237,10 +347,14 @@ export class ChatService {
       updatedAt: room.updatedAt,
       memberCount: room._count.members,
       lastMessage,
+      unreadCount,
     };
   }
 
-  private toMessageResponse = (message: ChatMessage): MessageResponse => ({
+  private toMessageResponse = (
+    message: ChatMessage,
+    readBy?: ReadReceiptUser[],
+  ): MessageResponse => ({
     id: message.id,
     roomId: message.roomId,
     senderId: message.senderId,
@@ -250,5 +364,8 @@ export class ChatService {
     isEdited: message.isEdited,
     editedAt: message.editedAt,
     createdAt: message.createdAt,
+    readBy: readBy ?? [],
   });
 }
+
+

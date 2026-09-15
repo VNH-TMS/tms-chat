@@ -76,6 +76,24 @@ export class ChatController {
     return message;
   }
 
+  @Post('rooms/:roomId/read')
+  async markRoomAsRead(
+    @Headers() headers: Record<string, string | string[] | undefined>,
+    @Param('roomId') roomId: string,
+  ) {
+    const user = this.userFromHeaders(headers);
+    const result = await this.chatService.markRoomAsRead(user, roomId);
+    if (result.markedMessageIds.length > 0) {
+      this.chatGateway.broadcastReadReceipt(
+        roomId,
+        result.markedMessageIds,
+        result.reader,
+        result.affectedSenderIds,
+      );
+    }
+    return { ok: true, markedCount: result.markedMessageIds.length };
+  }
+
   @Get('socket-ticket')
   createSocketTicket(
     @Headers() headers: Record<string, string | string[] | undefined>,

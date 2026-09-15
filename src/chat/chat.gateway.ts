@@ -8,7 +8,7 @@ import {
 } from '@nestjs/websockets';
 import { Logger } from '@nestjs/common';
 import type { Server, Socket } from 'socket.io';
-import { AuthenticatedUser, ChatService } from './chat.service';
+import { AuthenticatedUser, ChatService, ReadReceiptUser } from './chat.service';
 import { verifyChatSocketTicket } from './chat-ticket';
 
 interface JoinRoomPayload {
@@ -23,6 +23,10 @@ interface SendMessagePayload {
 interface TypingPayload {
   roomId?: unknown;
   isTyping?: unknown;
+}
+
+interface MarkReadPayload {
+  roomId?: unknown;
 }
 
 @WebSocketGateway({
@@ -95,6 +99,20 @@ export class ChatGateway implements OnGatewayConnection {
     this.server.to(this.roomName(message.roomId)).emit('chat:message', message);
   }
 
+  broadcastReadReceipt(
+    roomId: string,
+    messageIds: string[],
+    reader: ReadReceiptUser,
+    affectedSenderIds: string[],
+  ): void {
+    // Emit to the room so all connected clients can update read receipts
+    this.server.to(this.roomName(roomId)).emit('chat:messages-read', {
+      roomId,
+      messageIds,
+      reader,
+    });
+  }
+
   @SubscribeMessage('chat:send-message')
   async sendMessage(
     @ConnectedSocket() client: Socket,
@@ -139,6 +157,33 @@ export class ChatGateway implements OnGatewayConnection {
     });
   }
 
+  @SubscribeMessage('chat:mark-read')
+  async markRead(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() payload: MarkReadPayload,
+  ) {
+    const user = this.requireUser(client);
+    const roomId = this.roomIdFrom(payload);
+    if (!user || !roomId) return { ok: false, error: 'Invalid request' };
+
+    try {
+      const result = await this.chatService.markRoomAsRead(user, roomId);
+      if (result.markedMessageIds.length > 0) {
+        this.broadcastReadReceipt(
+          roomId,
+          result.markedMessageIds,
+          result.reader,
+          result.affectedSenderIds,
+        );
+      }
+      return { ok: true, markedCount: result.markedMessageIds.length };
+    } catch (error) {
+      const reason =
+        error instanceof Error ? error.message : 'Unable to mark as read';
+      return { ok: false, error: reason };
+    }
+  }
+
   private requireUser(client: Socket): AuthenticatedUser | null {
     const user = client.data.user as AuthenticatedUser | undefined;
     if (!user?.id || !user.name) {
@@ -149,7 +194,7 @@ export class ChatGateway implements OnGatewayConnection {
   }
 
   private roomIdFrom(
-    payload: JoinRoomPayload | SendMessagePayload | TypingPayload,
+    payload: JoinRoomPayload | SendMessagePayload | TypingPayload | MarkReadPayload,
   ): string | null {
     const roomId = payload?.roomId;
     return typeof roomId === 'string' && roomId.trim() ? roomId.trim() : null;

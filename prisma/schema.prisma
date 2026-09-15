@@ -80,11 +80,30 @@ model ChatMessage {
   deletedAt DateTime? @map("deleted_at") // Soft delete
 
   // Relations
-  room ChatRoom @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  room       ChatRoom          @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  readBy     ChatMessageRead[]
 
   @@index([roomId], map: "idx_chat_messages_room_id")
   @@index([senderId], map: "idx_chat_messages_sender_id")
   @@index([createdAt(sort: Desc)], map: "idx_chat_messages_created_at")
   @@index([roomId, createdAt(sort: Desc)], map: "idx_chat_messages_room_recent")
   @@map("chat_messages")
+}
+
+/// Read receipts - tracks who has read which message
+/// Used to show "đã xem" status on sent messages
+model ChatMessageRead {
+  id        String   @id @default(uuid()) @db.Uuid
+  messageId String   @map("message_id") @db.Uuid
+  userId    String   @map("user_id") @db.Uuid   // logical FK → tms-user
+  userName  String   @map("user_name") @db.VarChar(255)
+  readAt    DateTime @default(now()) @map("read_at")
+
+  // Relations
+  message ChatMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@unique([messageId, userId], map: "uq_chat_message_read_message_user")
+  @@index([messageId], map: "idx_chat_message_read_message_id")
+  @@index([userId], map: "idx_chat_message_read_user_id")
+  @@map("chat_message_reads")
 }

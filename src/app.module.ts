@@ -1,4 +1,6 @@
 import { Module } from '@nestjs/common';
+import { APP_GUARD } from '@nestjs/core';
+import { InternalSecretGuard } from './auth/internal-secret.guard';
 import { ConfigModule } from '@nestjs/config';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
@@ -16,6 +18,6 @@ import { GroupEventListenerService } from './events/group-event-listener.service
     RedisModule,
   ],
   controllers: [AppController, ChatController],
-  providers: [AppService, ChatService, ChatGateway, GroupEventListenerService],
+  providers: [AppService, ChatService, ChatGateway, GroupEventListenerService, { provide: APP_GUARD, useClass: InternalSecretGuard }],
 })
 export class AppModule {}

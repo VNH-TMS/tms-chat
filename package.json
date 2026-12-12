@@ -34,6 +34,7 @@
     "@socket.io/redis-adapter": "^8.3.0",
     "dotenv": "^17.4.2",
     "ioredis": "^5.3.2",
+    "jose": "^6.3.1",
     "prisma": "^6.0.0",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1",

@@ -35,8 +35,20 @@ class RedisIoAdapter extends IoAdapter {
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
 
+  const defaultCorsOrigins = [
+    'http://localhost:3000',
+    'http://localhost:3001',
+    'http://localhost:3002',
+    'https://app.clound.io.vn',
+    'https://admin.clound.io.vn',
+  ];
+  const configuredOrigins = (process.env.CORS_ORIGIN ?? '')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+
   app.enableCors({
-    origin: process.env.CORS_ORIGIN?.split(',').map((o) => o.trim()) ?? '*',
+    origin: configuredOrigins.length > 0 ? configuredOrigins : defaultCorsOrigins,
     credentials: true,
   });
 

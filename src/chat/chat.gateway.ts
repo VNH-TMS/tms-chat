@@ -29,11 +29,25 @@ interface MarkReadPayload {
   roomId?: unknown;
 }
 
+const DEFAULT_CORS_ORIGINS = [
+  'http://localhost:3000',
+  'http://localhost:3001',
+  'http://localhost:3002',
+  'https://app.clound.io.vn',
+  'https://admin.clound.io.vn',
+];
+const CONFIGURED_CORS_ORIGINS = (process.env.CORS_ORIGIN ?? '')
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+
 @WebSocketGateway({
   namespace: '/chat',
   cors: {
     origin:
-      process.env.CORS_ORIGIN?.split(',').map((origin) => origin.trim()) ?? '*',
+      CONFIGURED_CORS_ORIGINS.length > 0
+        ? CONFIGURED_CORS_ORIGINS
+        : DEFAULT_CORS_ORIGINS,
     credentials: true,
   },
 })

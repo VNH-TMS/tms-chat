@@ -159,7 +159,7 @@ export class ChatService {
     const lockKey = `chat:direct:${pair[0]}:${pair[1]}`;
 
     const result = await this.prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}::text))`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}::text))`;
 
       const existing = await tx.chatRoom.findFirst({
         where: {

@@ -113,6 +113,17 @@ export class ChatGateway implements OnGatewayConnection {
     this.server.to(this.roomName(message.roomId)).emit('chat:message', message);
   }
 
+  /**
+   * Make every connected socket of the given users join a chat room channel
+   * (used when a direct room is created or reopened) and notify them.
+   */
+  attachUsersToRoom(roomId: string, userIds: string[]): void {
+    for (const userId of userIds) {
+      this.server.in(this.userRoom(userId)).socketsJoin(this.roomName(roomId));
+      this.server.to(this.userRoom(userId)).emit('chat:room-updated', { roomId });
+    }
+  }
+
   broadcastReadReceipt(
     roomId: string,
     messageIds: string[],

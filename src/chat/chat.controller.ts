@@ -21,6 +21,11 @@ interface CreateMessageBody {
   content?: unknown;
 }
 
+interface CreateDirectRoomBody {
+  targetUserId?: unknown;
+  targetUserName?: unknown;
+}
+
 @Controller('api/chat')
 export class ChatController {
   constructor(
@@ -43,6 +48,22 @@ export class ChatController {
       body?.name,
       body?.memberIds,
     );
+  }
+
+  @Post('rooms/direct')
+  async createDirectRoom(
+    @Headers() headers: Record<string, string | string[] | undefined>,
+    @Body() body: CreateDirectRoomBody,
+  ) {
+    const { room, memberIds } = await this.chatService.getOrCreateDirectRoom(
+      this.userFromHeaders(headers),
+      body?.targetUserId,
+      body?.targetUserName,
+    );
+    // Subscribe already-connected sockets of both users so real-time delivery
+    // works immediately for a newly created / reopened conversation.
+    this.chatGateway.attachUsersToRoom(room.id, memberIds);
+    return room;
   }
 
   @Get('rooms/:roomId/messages')

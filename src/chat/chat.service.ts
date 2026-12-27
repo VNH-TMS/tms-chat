@@ -35,7 +35,28 @@ export interface RoomResponse {
     createdAt: Date;
   } | null;
   unreadCount: number;
+  /** Direct rooms only: the other participant from the caller's perspective. */
+  peerUserId?: string | null;
+  peerName?: string | null;
+  /** Name to render for the caller (peer name for direct rooms). */
+  displayName?: string;
 }
+
+interface DirectPeer {
+  peerUserId: string | null;
+  peerName: string | null;
+}
+
+/** Metadata stored in chat_rooms.name for direct rooms (no schema change). */
+interface DirectRoomMeta {
+  t: 'dm';
+  u: Record<string, string>;
+}
+
+const DIRECT_ROOM_TYPE = 'direct';
+const DIRECT_NAME_MAX = 80;
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export interface MessageResponse {
   id: string;
@@ -99,9 +120,100 @@ export class ChatService {
       unreadCounts.map(({ roomId, count }) => [roomId, count]),
     );
 
-    return memberships.map(({ room }) =>
-      this.toRoomResponse(room, unreadMap.get(room.id) ?? 0),
+    const peers = await this.resolveDirectPeers(
+      userId,
+      memberships.map(({ room }) => room),
     );
+
+    return memberships.map(({ room }) =>
+      this.toRoomResponse(room, unreadMap.get(room.id) ?? 0, peers.get(room.id)),
+    );
+  }
+
+  /**
+   * Create (or reuse) the 1-1 direct room between the caller and target user.
+   * Concurrency-safe: a transaction-scoped advisory lock keyed by the sorted
+   * user pair serialises concurrent requests for the same pair.
+   */
+  async getOrCreateDirectRoom(
+    user: AuthenticatedUser,
+    targetUserId: unknown,
+    targetUserName: unknown,
+  ): Promise<{ room: RoomResponse; created: boolean; memberIds: string[] }> {
+    if (typeof targetUserId !== 'string' || !targetUserId.trim()) {
+      throw new BadRequestException('targetUserId is required');
+    }
+    const targetId = targetUserId.trim();
+    if (!UUID_PATTERN.test(targetId)) {
+      throw new BadRequestException('targetUserId must be a valid UUID');
+    }
+    if (targetId.toLowerCase() === user.id.toLowerCase()) {
+      throw new BadRequestException('You cannot start a direct chat with yourself');
+    }
+    const targetName =
+      typeof targetUserName === 'string' && targetUserName.trim()
+        ? targetUserName.trim().slice(0, DIRECT_NAME_MAX)
+        : null;
+    const selfName = user.name.slice(0, DIRECT_NAME_MAX);
+    const pair = [user.id, targetId].sort();
+    const lockKey = `chat:direct:${pair[0]}:${pair[1]}`;
+
+    const result = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}::text))`;
+
+      const existing = await tx.chatRoom.findFirst({
+        where: {
+          roomType: DIRECT_ROOM_TYPE,
+          groupId: null,
+          members: {
+            some: { userId: user.id },
+            every: { userId: { in: pair } },
+          },
+          AND: [{ members: { some: { userId: targetId } } }],
+        },
+        orderBy: { createdAt: 'asc' },
+        include: { members: { select: { userId: true } } },
+      });
+
+      if (existing) {
+        // Re-open memberships for anyone who had left the conversation.
+        await tx.chatRoomMember.updateMany({
+          where: { roomId: existing.id, userId: { in: pair }, leftAt: { not: null } },
+          data: { leftAt: null },
+        });
+        // Refresh stored display names (best effort, keeps known names).
+        const meta = this.parseDirectMeta(existing.name);
+        const names: Record<string, string> = { ...(meta?.u ?? {}) };
+        names[user.id] = selfName;
+        if (targetName) names[targetId] = targetName;
+        const nextName = this.buildDirectName(names, user.id, targetId);
+        if (nextName !== existing.name) {
+          await tx.chatRoom.update({
+            where: { id: existing.id },
+            data: { name: nextName, updatedAt: existing.updatedAt },
+          });
+        }
+        return { roomId: existing.id, created: false };
+      }
+
+      const names: Record<string, string> = { [user.id]: selfName };
+      if (targetName) names[targetId] = targetName;
+      const created = await tx.chatRoom.create({
+        data: {
+          name: this.buildDirectName(names, user.id, targetId),
+          roomType: DIRECT_ROOM_TYPE,
+          groupId: null,
+          createdBy: user.id,
+          members: {
+            create: pair.map((memberId) => ({ userId: memberId, role: 'member' })),
+          },
+        },
+      });
+      return { roomId: created.id, created: true };
+    });
+
+    const room = await this.getRoom(user.id, result.roomId);
+    return { room, created: result.created, memberIds: pair };
   }
 
   async getRoom(userId: string, roomId: string): Promise<RoomResponse> {
@@ -130,7 +242,8 @@ export class ChatService {
       },
     });
 
-    return this.toRoomResponse(room, unreadCount);
+    const peers = await this.resolveDirectPeers(userId, [room]);
+    return this.toRoomResponse(room, unreadCount, peers.get(room.id));
   }
 
   async createCustomRoom(
@@ -307,6 +420,124 @@ export class ChatService {
     return membership;
   }
 
+  /**
+   * Resolve the "other participant" for each direct room from the caller's
+   * perspective. Uses member rows (peer id) first, then the best available
+   * name source: the peer's latest message (verified sender name), the stored
+   * room metadata, and finally a legacy "DM: a & b" room name.
+   */
+  private async resolveDirectPeers(
+    userId: string,
+    rooms: Pick<ChatRoom, 'id' | 'name' | 'roomType' | 'createdBy'>[],
+  ): Promise<Map<string, DirectPeer>> {
+    const result = new Map<string, DirectPeer>();
+    const directRooms = rooms.filter((room) => room.roomType === DIRECT_ROOM_TYPE);
+    if (directRooms.length === 0) return result;
+    const roomIds = directRooms.map((room) => room.id);
+
+    const [members, peerMessages] = await Promise.all([
+      this.prisma.chatRoomMember.findMany({
+        where: { roomId: { in: roomIds }, userId: { not: userId } },
+        select: { roomId: true, userId: true },
+        orderBy: { joinedAt: 'asc' },
+      }),
+      this.prisma.chatMessage.findMany({
+        where: {
+          roomId: { in: roomIds },
+          senderId: { not: userId },
+          senderName: { not: null },
+          deletedAt: null,
+        },
+        orderBy: { createdAt: 'desc' },
+        distinct: ['roomId'],
+        select: { roomId: true, senderId: true, senderName: true },
+      }),
+    ]);
+
+    const peerIdByRoom = new Map<string, string>();
+    for (const member of members) {
+      if (!peerIdByRoom.has(member.roomId)) {
+        peerIdByRoom.set(member.roomId, member.userId);
+      }
+    }
+    const messageByRoom = new Map(peerMessages.map((msg) => [msg.roomId, msg]));
+
+    for (const room of directRooms) {
+      const meta = this.parseDirectMeta(room.name);
+      let peerUserId = peerIdByRoom.get(room.id) ?? null;
+      if (!peerUserId && meta) {
+        peerUserId = Object.keys(meta.u).find((id) => id !== userId) ?? null;
+      }
+      const message = messageByRoom.get(room.id);
+      let peerName: string | null = null;
+      if (message?.senderName && (!peerUserId || message.senderId === peerUserId)) {
+        peerName = message.senderName;
+      }
+      if (!peerName && meta && peerUserId) {
+        peerName = meta.u[peerUserId] ?? null;
+      }
+      if (!peerName && !meta) {
+        peerName = this.peerNameFromLegacyName(room, userId);
+      }
+      result.set(room.id, { peerUserId, peerName });
+    }
+    return result;
+  }
+
+  private parseDirectMeta(name: string): DirectRoomMeta | null {
+    if (!name.startsWith('{')) return null;
+    try {
+      const parsed = JSON.parse(name) as unknown;
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        (parsed as DirectRoomMeta).t === 'dm' &&
+        (parsed as DirectRoomMeta).u &&
+        typeof (parsed as DirectRoomMeta).u === 'object'
+      ) {
+        const users: Record<string, string> = {};
+        for (const [id, value] of Object.entries((parsed as DirectRoomMeta).u)) {
+          if (typeof value === 'string' && value.trim()) users[id] = value;
+        }
+        return { t: 'dm', u: users };
+      }
+    } catch {
+      // Not JSON metadata — fall through.
+    }
+    return null;
+  }
+
+  /** Build the JSON metadata name, shrinking names to fit VARCHAR(255). */
+  private buildDirectName(
+    names: Record<string, string>,
+    selfId: string,
+    targetId: string,
+  ): string {
+    let limit = DIRECT_NAME_MAX;
+    while (limit >= 0) {
+      const users: Record<string, string> = {};
+      for (const id of [selfId, targetId]) {
+        const value = names[id]?.slice(0, limit);
+        if (value) users[id] = value;
+      }
+      const serialized = JSON.stringify({ t: 'dm', u: users });
+      if (serialized.length <= 255) return serialized;
+      limit -= 10;
+    }
+    return JSON.stringify({ t: 'dm', u: {} });
+  }
+
+  private peerNameFromLegacyName(
+    room: Pick<ChatRoom, 'name' | 'createdBy'>,
+    userId: string,
+  ): string | null {
+    const match = /^DM:\s*(.+?)\s*&\s*(.+)$/.exec(room.name);
+    if (!match) return null;
+    // Legacy format is "DM: <creator> & <target>".
+    const name = room.createdBy === userId ? match[2] : match[1];
+    return name.trim() || null;
+  }
+
   private requireText(
     value: unknown,
     label: string,
@@ -334,11 +565,31 @@ export class ChatService {
       >[];
     },
     unreadCount = 0,
+    peer?: DirectPeer,
   ): RoomResponse {
     const lastMessage = room.messages[0] ?? null;
+    if (room.roomType === DIRECT_ROOM_TYPE) {
+      const displayName = peer?.peerName || 'Direct message';
+      return {
+        id: room.id,
+        name: displayName,
+        roomType: room.roomType,
+        groupId: room.groupId,
+        createdBy: room.createdBy,
+        createdAt: room.createdAt,
+        updatedAt: room.updatedAt,
+        memberCount: room._count.members,
+        lastMessage,
+        unreadCount,
+        peerUserId: peer?.peerUserId ?? null,
+        peerName: peer?.peerName ?? null,
+        displayName,
+      };
+    }
     return {
       id: room.id,
       name: room.name,
+      displayName: room.name,
       roomType: room.roomType,
       groupId: room.groupId,
       createdBy: room.createdBy,

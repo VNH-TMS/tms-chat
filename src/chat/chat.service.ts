@@ -331,7 +331,66 @@ export class ChatService {
       });
       return created;
     });
+
+    void this.dispatchChatWebPush(user, roomId, safeContent, message.id);
+
     return this.toMessageResponse(message);
+  }
+
+  private async dispatchChatWebPush(
+    sender: AuthenticatedUser,
+    roomId: string,
+    content: string,
+    messageId: string,
+  ): Promise<void> {
+    const notifUrl = (
+      process.env.NOTIFICATION_SERVICE_URL || 'http://tms-notification:3040'
+    ).replace(/\/$/, '');
+    const internalSecret = process.env.INTERNAL_SECRET || '';
+    if (!internalSecret) return;
+
+    try {
+      const room = await this.prisma.chatRoom.findUnique({
+        where: { id: roomId },
+        select: {
+          name: true,
+          roomType: true,
+          groupId: true,
+          members: {
+            where: { leftAt: null, userId: { not: sender.id } },
+            select: { userId: true },
+          },
+        },
+      });
+      const recipientIds = (room?.members || []).map((m) => m.userId);
+      if (!room || recipientIds.length === 0) return;
+
+      const isDirect = room.roomType === 'direct';
+      const title = isDirect
+        ? `Tin nhắn mới từ ${sender.name}`
+        : `${room.name} • ${sender.name}`;
+      const body = content.length > 120 ? `${content.slice(0, 117)}...` : content;
+      const url = room.groupId
+        ? `/dashboard/groups/${room.groupId}`
+        : '/dashboard';
+
+      await fetch(`${notifUrl}/notifications/push/send`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-internal-secret': internalSecret,
+        },
+        body: JSON.stringify({
+          userIds: recipientIds,
+          title,
+          body,
+          url,
+          tag: `chat-${roomId}-${messageId}`,
+        }),
+      });
+    } catch {
+      // Never block chat delivery if background push fails
+    }
   }
 
   async markRoomJoined(userId: string, roomId: string): Promise<void> {

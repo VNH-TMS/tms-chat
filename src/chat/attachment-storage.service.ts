@@ -19,7 +19,7 @@ export interface StoredEncryptedFile {
   isImage: boolean;
 }
 
-const MAX_FILE_SIZE_BYTES = 15 * 1024 * 1024; // 15 MB
+const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
 
 const ALLOWED_TYPES: Record<string, { mime: string; isImage: boolean }> = {
   '.jpg': { mime: 'image/jpeg', isImage: true },
@@ -76,7 +76,7 @@ export class AttachmentStorageService {
       const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
       this.logger.warn(`Rejected oversized attachment: ${sizeMb} MB`);
       throw new BadRequestException(
-        `Tệp/hình ảnh quá nặng (${sizeMb} MB). Giới hạn tối đa là 15 MB.`,
+        `Tệp/hình ảnh quá nặng (${sizeMb} MB). Giới hạn tối đa là 25 MB.`,
       );
     }
 

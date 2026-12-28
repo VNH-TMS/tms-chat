@@ -18,6 +18,7 @@ interface JoinRoomPayload {
 interface SendMessagePayload {
   roomId?: unknown;
   content?: unknown;
+  mentionUserIds?: unknown;
 }
 
 interface TypingPayload {
@@ -152,6 +153,7 @@ export class ChatGateway implements OnGatewayConnection {
         user,
         roomId,
         payload?.content,
+        payload?.mentionUserIds,
       );
       this.broadcastMessage(message);
       return { ok: true, message };

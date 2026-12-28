@@ -17,11 +17,12 @@ export interface StoredEncryptedFile {
   safeName: string;
   mimeType: string;
   isImage: boolean;
+  isAudio: boolean;
 }
 
 const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
 
-const ALLOWED_TYPES: Record<string, { mime: string; isImage: boolean }> = {
+const ALLOWED_TYPES: Record<string, { mime: string; isImage: boolean; isAudio?: boolean }> = {
   '.jpg': { mime: 'image/jpeg', isImage: true },
   '.jpeg': { mime: 'image/jpeg', isImage: true },
   '.png': { mime: 'image/png', isImage: true },
@@ -29,6 +30,11 @@ const ALLOWED_TYPES: Record<string, { mime: string; isImage: boolean }> = {
   '.gif': { mime: 'image/gif', isImage: true },
   '.heic': { mime: 'image/heic', isImage: true },
   '.heif': { mime: 'image/heif', isImage: true },
+  '.webm': { mime: 'audio/webm', isImage: false, isAudio: true },
+  '.mp4': { mime: 'audio/mp4', isImage: false, isAudio: true },
+  '.m4a': { mime: 'audio/mp4', isImage: false, isAudio: true },
+  '.ogg': { mime: 'audio/ogg', isImage: false, isAudio: true },
+  '.wav': { mime: 'audio/wav', isImage: false, isAudio: true },
   '.pdf': { mime: 'application/pdf', isImage: false },
   '.doc': { mime: 'application/msword', isImage: false },
   '.docx': {
@@ -82,11 +88,16 @@ export class AttachmentStorageService {
 
     const original = (file.originalname || 'file').replace(/[\r\n]/g, ' ').trim();
     const ext = extname(original).toLowerCase();
+    const rawMime = (file.mimetype || '').split(';')[0].trim().toLowerCase();
     let typeRule = ALLOWED_TYPES[ext];
+    // For browser-recorded audio containers (.webm / .mp4), require audio/* MIME
+    if (typeRule?.isAudio && rawMime && !rawMime.startsWith('audio/')) {
+      typeRule = undefined as unknown as { mime: string; isImage: boolean; isAudio?: boolean };
+    }
     // Fallback to MIME type if mobile browser strips the extension
-    if (!typeRule && file.mimetype) {
+    if (!typeRule && rawMime) {
       const entry = Object.values(ALLOWED_TYPES).find(
-        (rule) => rule.mime === file.mimetype.toLowerCase(),
+        (rule) => rule.mime === rawMime,
       );
       if (entry) typeRule = entry;
     }
@@ -95,7 +106,7 @@ export class AttachmentStorageService {
         `Rejected unsupported attachment: name="${original}" ext="${ext}" mime="${file.mimetype}"`,
       );
       throw new BadRequestException(
-        `Định dạng "${ext || file.mimetype || 'không xác định'}" chưa được hỗ trợ. Hỗ trợ: JPG, PNG, WebP, GIF, HEIC, PDF, Word, Excel.`,
+        `Định dạng "${ext || file.mimetype || 'không xác định'}" chưa được hỗ trợ. Hỗ trợ: JPG, PNG, WebP, GIF, HEIC, âm thanh (MP4/WebM/M4A/OGG/WAV), PDF, Word, Excel.`,
       );
     }
 
@@ -125,6 +136,7 @@ export class AttachmentStorageService {
       safeName,
       mimeType: typeRule.mime,
       isImage: typeRule.isImage,
+      isAudio: Boolean(typeRule.isAudio),
     };
   }
 

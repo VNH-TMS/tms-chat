@@ -25,6 +25,11 @@ interface CreateRoomBody {
 
 interface CreateMessageBody {
   content?: unknown;
+  mentionUserIds?: unknown;
+}
+
+interface MuteRoomBody {
+  duration?: unknown;
 }
 
 interface CreateDirectRoomBody {
@@ -98,9 +103,23 @@ export class ChatController {
       this.userFromHeaders(headers),
       roomId,
       body?.content,
+      body?.mentionUserIds,
     );
     this.chatGateway.broadcastMessage(message);
     return message;
+  }
+
+  @Post('rooms/:roomId/mute')
+  muteRoom(
+    @Headers() headers: Record<string, string | string[] | undefined>,
+    @Param('roomId') roomId: string,
+    @Body() body: MuteRoomBody,
+  ) {
+    return this.chatService.setRoomMute(
+      this.userFromHeaders(headers).id,
+      roomId,
+      body?.duration,
+    );
   }
 
   @Post('rooms/:roomId/attachments')

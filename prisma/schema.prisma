@@ -50,8 +50,9 @@ model ChatRoomMember {
   roomId   String    @map("room_id") @db.Uuid
   userId   String    @map("user_id") @db.Uuid // logical FK → tms-user
   role     String    @default("member") @db.VarChar(50) // 'admin' | 'member'
-  joinedAt DateTime  @default(now()) @map("joined_at")
-  leftAt   DateTime? @map("left_at") // NULL = active, timestamp = left
+  joinedAt   DateTime  @default(now()) @map("joined_at")
+  leftAt     DateTime? @map("left_at") // NULL = active, timestamp = left
+  mutedUntil DateTime? @map("muted_until") @db.Timestamptz(6)
 
   // Relations
   room ChatRoom @relation(fields: [roomId], references: [id], onDelete: Cascade)

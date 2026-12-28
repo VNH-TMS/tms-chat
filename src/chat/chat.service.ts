@@ -36,6 +36,7 @@ export interface RoomResponse {
     createdAt: Date;
   } | null;
   unreadCount: number;
+  mutedUntil: Date | null;
   /** Direct rooms only: the other participant from the caller's perspective. */
   peerUserId?: string | null;
   peerName?: string | null;
@@ -65,6 +66,7 @@ export interface AttachmentResponse {
   mimeType: string;
   sizeBytes: number;
   isImage: boolean;
+  isAudio: boolean;
   url: string;
 }
 
@@ -139,8 +141,8 @@ export class ChatService {
       memberships.map(({ room }) => room),
     );
 
-    return memberships.map(({ room }) =>
-      this.toRoomResponse(room, unreadMap.get(room.id) ?? 0, peers.get(room.id)),
+    return memberships.map(({ room, mutedUntil }) =>
+      this.toRoomResponse(room, unreadMap.get(room.id) ?? 0, peers.get(room.id), mutedUntil),
     );
   }
 
@@ -257,7 +259,39 @@ export class ChatService {
     });
 
     const peers = await this.resolveDirectPeers(userId, [room]);
-    return this.toRoomResponse(room, unreadCount, peers.get(room.id));
+    return this.toRoomResponse(room, unreadCount, peers.get(room.id), membership.mutedUntil);
+  }
+
+  async setRoomMute(
+    userId: string,
+    roomId: string,
+    durationRaw: unknown,
+  ): Promise<{ mutedUntil: Date | null }> {
+    await this.requireActiveMember(userId, roomId);
+    const duration = typeof durationRaw === 'string' ? durationRaw.trim() : '';
+    let mutedUntil: Date | null;
+    if (duration === 'off') {
+      mutedUntil = null;
+    } else if (duration === '1h') {
+      mutedUntil = new Date(Date.now() + 60 * 60 * 1000);
+    } else if (duration === '8h') {
+      mutedUntil = new Date(Date.now() + 8 * 60 * 60 * 1000);
+    } else if (duration === '24h') {
+      mutedUntil = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    } else if (duration === 'forever') {
+      mutedUntil = new Date('9999-12-31T23:59:59.999Z');
+    } else {
+      throw new BadRequestException(
+        'Invalid mute duration. Allowed: 1h, 8h, 24h, forever, off',
+      );
+    }
+
+    await this.prisma.chatRoomMember.updateMany({
+      where: { roomId, userId, leftAt: null },
+      data: { mutedUntil },
+    });
+
+    return { mutedUntil };
   }
 
   async createCustomRoom(
@@ -329,9 +363,11 @@ export class ChatService {
     user: AuthenticatedUser,
     roomId: string,
     content: unknown,
+    mentionUserIdsRaw?: unknown,
   ): Promise<MessageResponse> {
     await this.requireActiveMember(user.id, roomId);
     const safeContent = this.requireText(content, 'Message', 4000);
+    const mentionUserIds = await this.validateMentionIds(roomId, mentionUserIdsRaw);
 
     const message = await this.prisma.$transaction(async (tx) => {
       const created = await tx.chatMessage.create({
@@ -349,9 +385,37 @@ export class ChatService {
       return created;
     });
 
-    void this.dispatchChatWebPush(user, roomId, safeContent, message.id);
+    void this.dispatchChatWebPush(
+      user,
+      roomId,
+      safeContent,
+      message.id,
+      mentionUserIds,
+    );
 
     return this.toMessageResponse(message);
+  }
+
+  private async validateMentionIds(
+    roomId: string,
+    raw: unknown,
+  ): Promise<string[]> {
+    if (raw === undefined || raw === null) return [];
+    if (!Array.isArray(raw)) return [];
+    const candidateIds = [
+      ...new Set(
+        raw
+          .filter((id): id is string => typeof id === 'string')
+          .map((id) => id.trim())
+          .filter((id) => UUID_PATTERN.test(id)),
+      ),
+    ];
+    if (candidateIds.length === 0) return [];
+    const activeMembers = await this.prisma.chatRoomMember.findMany({
+      where: { roomId, leftAt: null, userId: { in: candidateIds } },
+      select: { userId: true },
+    });
+    return activeMembers.map((m) => m.userId);
   }
 
   async createAttachmentMessage(
@@ -367,7 +431,12 @@ export class ChatService {
         ? caption.trim().slice(0, 2000)
         : '';
     const content =
-      safeCaption || (stored.isImage ? '[Hình ảnh]' : stored.safeName);
+      safeCaption ||
+      (stored.isImage
+        ? '[Hình ảnh]'
+        : stored.isAudio
+          ? '[Tin nhắn thoại]'
+          : stored.safeName);
 
     let createdMessage: ChatMessage;
     let createdAttachment: ChatAttachment;
@@ -379,7 +448,11 @@ export class ChatService {
             senderId: user.id,
             senderName: user.name,
             content,
-            messageType: stored.isImage ? 'image' : 'file',
+            messageType: stored.isImage
+              ? 'image'
+              : stored.isAudio
+                ? 'audio'
+                : 'file',
           },
         });
         const att = await tx.chatAttachment.create({
@@ -410,7 +483,9 @@ export class ChatService {
 
     const pushBody = stored.isImage
       ? `Đã gửi một hình ảnh${safeCaption ? `: ${safeCaption}` : ''}`
-      : `Đã gửi tệp: ${stored.safeName}`;
+      : stored.isAudio
+        ? 'Đã gửi tin nhắn thoại'
+        : `Đã gửi tệp: ${stored.safeName}`;
     void this.dispatchChatWebPush(user, roomId, pushBody, createdMessage.id);
 
     return this.toMessageResponse(createdMessage, [], [createdAttachment]);
@@ -454,6 +529,7 @@ export class ChatService {
     roomId: string,
     content: string,
     messageId: string,
+    mentionUserIds: string[] = [],
   ): Promise<void> {
     const notifUrl = (
       process.env.NOTIFICATION_SERVICE_URL || 'http://tms-notification:3040'
@@ -470,34 +546,62 @@ export class ChatService {
           groupId: true,
           members: {
             where: { leftAt: null, userId: { not: sender.id } },
-            select: { userId: true },
+            select: { userId: true, mutedUntil: true },
           },
         },
       });
-      const recipientIds = (room?.members || []).map((m) => m.userId);
-      if (!room || recipientIds.length === 0) return;
+      if (!room || room.members.length === 0) return;
+
+      const now = Date.now();
+      const mentionSet = new Set(mentionUserIds);
+      const normalRecipients: string[] = [];
+      const mentionOverrideRecipients: string[] = [];
+
+      for (const member of room.members) {
+        const isMuted =
+          member.mutedUntil !== null && member.mutedUntil.getTime() > now;
+        if (!isMuted) {
+          normalRecipients.push(member.userId);
+        } else if (mentionSet.has(member.userId)) {
+          // Mention (@username) overrides room mute
+          mentionOverrideRecipients.push(member.userId);
+        }
+      }
+
+      if (normalRecipients.length === 0 && mentionOverrideRecipients.length === 0) {
+        return;
+      }
 
       const isDirect = room.roomType === 'direct';
-      const title = isDirect
+      const normalTitle = isDirect
         ? `Tin nhắn mới từ ${sender.name}`
         : `${room.name} • ${sender.name}`;
+      const mentionTitle = `${sender.name} đã nhắc đến bạn trong ${isDirect ? 'tin nhắn riêng' : room.name}`;
       const body = content.length > 120 ? `${content.slice(0, 117)}...` : content;
       const url = `/chat?roomId=${encodeURIComponent(roomId)}`;
 
-      await fetch(`${notifUrl}/notifications/push/send`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-internal-secret': internalSecret,
-        },
-        body: JSON.stringify({
-          userIds: recipientIds,
-          title,
-          body,
-          url,
-          tag: `chat-${roomId}-${messageId}`,
-        }),
-      });
+      const sendBatch = async (userIds: string[], title: string, suffix: string) => {
+        if (userIds.length === 0) return;
+        await fetch(`${notifUrl}/notifications/push/send`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-internal-secret': internalSecret,
+          },
+          body: JSON.stringify({
+            userIds,
+            title,
+            body,
+            url,
+            tag: `chat-${roomId}-${messageId}-${suffix}`,
+          }),
+        });
+      };
+
+      await Promise.all([
+        sendBatch(normalRecipients, normalTitle, 'n'),
+        sendBatch(mentionOverrideRecipients, mentionTitle, 'm'),
+      ]);
     } catch {
       // Never block chat delivery if background push fails
     }
@@ -735,6 +839,7 @@ export class ChatService {
     },
     unreadCount = 0,
     peer?: DirectPeer,
+    mutedUntil: Date | null = null,
   ): RoomResponse {
     const lastMessage = room.messages[0] ?? null;
     if (room.roomType === DIRECT_ROOM_TYPE) {
@@ -750,6 +855,7 @@ export class ChatService {
         memberCount: room._count.members,
         lastMessage,
         unreadCount,
+        mutedUntil,
         peerUserId: peer?.peerUserId ?? null,
         peerName: peer?.peerName ?? null,
         displayName,
@@ -767,6 +873,7 @@ export class ChatService {
       memberCount: room._count.members,
       lastMessage,
       unreadCount,
+      mutedUntil,
     };
   }
 
@@ -791,6 +898,7 @@ export class ChatService {
       mimeType: att.mimeType,
       sizeBytes: att.sizeBytes,
       isImage: att.mimeType.startsWith('image/'),
+      isAudio: att.mimeType.startsWith('audio/'),
       url: `/api/chat/attachments/${att.id}`,
     })),
   });

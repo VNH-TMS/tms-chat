@@ -80,14 +80,37 @@ model ChatMessage {
   deletedAt DateTime? @map("deleted_at") // Soft delete
 
   // Relations
-  room       ChatRoom          @relation(fields: [roomId], references: [id], onDelete: Cascade)
-  readBy     ChatMessageRead[]
+  room        ChatRoom          @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  readBy      ChatMessageRead[]
+  attachments ChatAttachment[]
 
   @@index([roomId], map: "idx_chat_messages_room_id")
   @@index([senderId], map: "idx_chat_messages_sender_id")
   @@index([createdAt(sort: Desc)], map: "idx_chat_messages_created_at")
   @@index([roomId, createdAt(sort: Desc)], map: "idx_chat_messages_room_recent")
   @@map("chat_messages")
+}
+
+/// Encrypted file/image attachments linked to chat messages.
+/// Stored as AES-256-GCM ciphertext on disk; served strictly via authenticated room-member endpoint.
+model ChatAttachment {
+  id           String   @id @default(uuid()) @db.Uuid
+  messageId    String   @map("message_id") @db.Uuid
+  roomId       String   @map("room_id") @db.Uuid
+  uploadedBy   String   @map("uploaded_by") @db.Uuid
+  originalName String   @map("original_name") @db.VarChar(255)
+  mimeType     String   @map("mime_type") @db.VarChar(120)
+  sizeBytes    Int      @map("size_bytes")
+  storageKey   String   @unique @map("storage_key") @db.VarChar(255)
+  iv           String   @db.VarChar(32)
+  authTag      String   @map("auth_tag") @db.VarChar(32)
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  message ChatMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@index([messageId], map: "idx_chat_attachments_message_id")
+  @@index([roomId], map: "idx_chat_attachments_room_id")
+  @@map("chat_attachments")
 }
 
 /// Read receipts - tracks who has read which message

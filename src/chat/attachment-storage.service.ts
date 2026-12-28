@@ -1,0 +1,149 @@
+import { BadRequestException, Injectable, InternalServerErrorException, Logger } from '@nestjs/common';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { extname, join, resolve } from 'node:path';
+
+export interface UploadedAttachmentFile {
+  originalname: string;
+  mimetype: string;
+  size: number;
+  buffer: Buffer;
+}
+
+export interface StoredEncryptedFile {
+  storageKey: string;
+  iv: string;
+  authTag: string;
+  safeName: string;
+  mimeType: string;
+  isImage: boolean;
+}
+
+const MAX_FILE_SIZE_BYTES = 15 * 1024 * 1024; // 15 MB
+
+const ALLOWED_TYPES: Record<string, { mime: string; isImage: boolean }> = {
+  '.jpg': { mime: 'image/jpeg', isImage: true },
+  '.jpeg': { mime: 'image/jpeg', isImage: true },
+  '.png': { mime: 'image/png', isImage: true },
+  '.webp': { mime: 'image/webp', isImage: true },
+  '.gif': { mime: 'image/gif', isImage: true },
+  '.pdf': { mime: 'application/pdf', isImage: false },
+  '.doc': { mime: 'application/msword', isImage: false },
+  '.docx': {
+    mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    isImage: false,
+  },
+  '.xls': { mime: 'application/vnd.ms-excel', isImage: false },
+  '.xlsx': {
+    mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    isImage: false,
+  },
+};
+
+@Injectable()
+export class AttachmentStorageService {
+  private readonly logger = new Logger(AttachmentStorageService.name);
+  private readonly uploadDir: string;
+  private readonly key: Buffer;
+
+  constructor() {
+    this.uploadDir = resolve(process.env.CHAT_UPLOAD_DIR || '/app/uploads');
+    const rawSecret =
+      process.env.CHAT_ATTACHMENT_KEY ||
+      process.env.CHAT_SOCKET_TICKET_SECRET ||
+      process.env.INTERNAL_SECRET ||
+      'dev-fallback-attachment-key';
+    this.key = createHash('sha256').update(rawSecret).digest();
+
+    try {
+      if (!existsSync(this.uploadDir)) {
+        mkdirSync(this.uploadDir, { recursive: true });
+      }
+      this.logger.log(`Encrypted chat attachment storage ready at ${this.uploadDir}`);
+    } catch (error) {
+      this.logger.error(`Failed to initialize upload directory: ${String(error)}`);
+    }
+  }
+
+  validateAndStore(file: UploadedAttachmentFile): StoredEncryptedFile {
+    if (!file || !file.buffer || file.size <= 0) {
+      throw new BadRequestException('File is required');
+    }
+    if (file.size > MAX_FILE_SIZE_BYTES) {
+      throw new BadRequestException('File size must not exceed 15 MB');
+    }
+
+    const original = (file.originalname || 'file').replace(/[\r\n]/g, ' ').trim();
+    const ext = extname(original).toLowerCase();
+    const typeRule = ALLOWED_TYPES[ext];
+    if (!typeRule) {
+      throw new BadRequestException(
+        'Unsupported file type. Allowed: JPG, PNG, WebP, GIF, PDF, DOC, DOCX, XLS, XLSX',
+      );
+    }
+
+    const safeName = original.replace(/[\\/:"*?<>|]+/g, '_').slice(0, 200) || `file${ext}`;
+    const storageKey = `${randomUUID()}.enc`;
+    const filePath = this.safePath(storageKey);
+
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', this.key, iv);
+    const encrypted = Buffer.concat([cipher.update(file.buffer), cipher.final()]);
+    const authTag = cipher.getAuthTag();
+
+    try {
+      if (!existsSync(this.uploadDir)) {
+        mkdirSync(this.uploadDir, { recursive: true });
+      }
+      writeFileSync(filePath, encrypted, { mode: 0o600 });
+    } catch (error) {
+      this.logger.error(`Failed to store encrypted attachment: ${String(error)}`);
+      throw new InternalServerErrorException('Unable to save attachment');
+    }
+
+    return {
+      storageKey,
+      iv: iv.toString('hex'),
+      authTag: authTag.toString('hex'),
+      safeName,
+      mimeType: typeRule.mime,
+      isImage: typeRule.isImage,
+    };
+  }
+
+  readDecrypted(storageKey: string, ivHex: string, authTagHex: string): Buffer {
+    const filePath = this.safePath(storageKey);
+    if (!existsSync(filePath)) {
+      throw new InternalServerErrorException('Attachment file not found on storage');
+    }
+    try {
+      const ciphertext = readFileSync(filePath);
+      const decipher = createDecipheriv(
+        'aes-256-gcm',
+        this.key,
+        Buffer.from(ivHex, 'hex'),
+      );
+      decipher.setAuthTag(Buffer.from(authTagHex, 'hex'));
+      return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    } catch (error) {
+      this.logger.error(`Failed to decrypt attachment ${storageKey}: ${String(error)}`);
+      throw new InternalServerErrorException('Unable to decrypt attachment');
+    }
+  }
+
+  removeQuietly(storageKey: string): void {
+    try {
+      const filePath = this.safePath(storageKey);
+      if (existsSync(filePath)) unlinkSync(filePath);
+    } catch {
+      // ignore cleanup failures
+    }
+  }
+
+  private safePath(storageKey: string): string {
+    if (!/^[0-9a-f-]{36}\.enc$/i.test(storageKey)) {
+      throw new BadRequestException('Invalid storage key');
+    }
+    return join(this.uploadDir, storageKey);
+  }
+}

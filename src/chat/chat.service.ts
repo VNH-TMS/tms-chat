@@ -4,8 +4,9 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { ChatMessage, ChatRoom, ChatRoomMember } from '@prisma/client';
+import { ChatAttachment, ChatMessage, ChatRoom, ChatRoomMember } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { AttachmentStorageService, UploadedAttachmentFile } from './attachment-storage.service';
 
 export interface AuthenticatedUser {
   id: string;
@@ -58,6 +59,15 @@ const DIRECT_NAME_MAX = 80;
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+export interface AttachmentResponse {
+  id: string;
+  originalName: string;
+  mimeType: string;
+  sizeBytes: number;
+  isImage: boolean;
+  url: string;
+}
+
 export interface MessageResponse {
   id: string;
   roomId: string;
@@ -69,11 +79,15 @@ export interface MessageResponse {
   editedAt: Date | null;
   createdAt: Date;
   readBy?: ReadReceiptUser[];
+  attachments?: AttachmentResponse[];
 }
 
 @Injectable()
 export class ChatService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly storage: AttachmentStorageService,
+  ) {}
 
   async listRooms(userId: string): Promise<RoomResponse[]> {
     const memberships = await this.prisma.chatRoomMember.findMany({
@@ -295,13 +309,16 @@ export class ChatService {
           select: { userId: true, userName: true, readAt: true },
           orderBy: { readAt: 'asc' },
         },
+        attachments: {
+          orderBy: { createdAt: 'asc' },
+        },
       },
     });
     const hasMore = rows.length > safeLimit;
     const messages = rows
       .slice(0, safeLimit)
       .reverse()
-      .map((msg) => this.toMessageResponse(msg, msg.readBy));
+      .map((msg) => this.toMessageResponse(msg, msg.readBy, msg.attachments));
     return {
       messages,
       nextCursor: hasMore ? (rows[safeLimit - 1]?.id ?? null) : null,
@@ -335,6 +352,101 @@ export class ChatService {
     void this.dispatchChatWebPush(user, roomId, safeContent, message.id);
 
     return this.toMessageResponse(message);
+  }
+
+  async createAttachmentMessage(
+    user: AuthenticatedUser,
+    roomId: string,
+    file: UploadedAttachmentFile,
+    caption?: unknown,
+  ): Promise<MessageResponse> {
+    await this.requireActiveMember(user.id, roomId);
+    const stored = this.storage.validateAndStore(file);
+    const safeCaption =
+      typeof caption === 'string' && caption.trim()
+        ? caption.trim().slice(0, 2000)
+        : '';
+    const content =
+      safeCaption || (stored.isImage ? '[Hình ảnh]' : stored.safeName);
+
+    let createdMessage: ChatMessage;
+    let createdAttachment: ChatAttachment;
+    try {
+      const result = await this.prisma.$transaction(async (tx) => {
+        const msg = await tx.chatMessage.create({
+          data: {
+            roomId,
+            senderId: user.id,
+            senderName: user.name,
+            content,
+            messageType: stored.isImage ? 'image' : 'file',
+          },
+        });
+        const att = await tx.chatAttachment.create({
+          data: {
+            messageId: msg.id,
+            roomId,
+            uploadedBy: user.id,
+            originalName: stored.safeName,
+            mimeType: stored.mimeType,
+            sizeBytes: file.size,
+            storageKey: stored.storageKey,
+            iv: stored.iv,
+            authTag: stored.authTag,
+          },
+        });
+        await tx.chatRoom.update({
+          where: { id: roomId },
+          data: { updatedAt: msg.createdAt },
+        });
+        return { msg, att };
+      });
+      createdMessage = result.msg;
+      createdAttachment = result.att;
+    } catch (error) {
+      this.storage.removeQuietly(stored.storageKey);
+      throw error;
+    }
+
+    const pushBody = stored.isImage
+      ? `Đã gửi một hình ảnh${safeCaption ? `: ${safeCaption}` : ''}`
+      : `Đã gửi tệp: ${stored.safeName}`;
+    void this.dispatchChatWebPush(user, roomId, pushBody, createdMessage.id);
+
+    return this.toMessageResponse(createdMessage, [], [createdAttachment]);
+  }
+
+  async getAttachmentForUser(
+    userId: string,
+    attachmentId: string,
+  ): Promise<{
+    buffer: Buffer;
+    mimeType: string;
+    originalName: string;
+    isImage: boolean;
+  }> {
+    if (!UUID_PATTERN.test(attachmentId)) {
+      throw new BadRequestException('Invalid attachment ID');
+    }
+    const attachment = await this.prisma.chatAttachment.findUnique({
+      where: { id: attachmentId },
+    });
+    if (!attachment) {
+      throw new NotFoundException('Attachment not found');
+    }
+    // Enforce strict room membership before decrypting or streaming bytes
+    await this.requireActiveMember(userId, attachment.roomId);
+    const buffer = this.storage.readDecrypted(
+      attachment.storageKey,
+      attachment.iv,
+      attachment.authTag,
+    );
+    return {
+      buffer,
+      mimeType: attachment.mimeType,
+      originalName: attachment.originalName,
+      isImage: attachment.mimeType.startsWith('image/'),
+    };
   }
 
   private async dispatchChatWebPush(
@@ -661,6 +773,7 @@ export class ChatService {
   private toMessageResponse = (
     message: ChatMessage,
     readBy?: ReadReceiptUser[],
+    attachments?: ChatAttachment[],
   ): MessageResponse => ({
     id: message.id,
     roomId: message.roomId,
@@ -672,6 +785,14 @@ export class ChatService {
     editedAt: message.editedAt,
     createdAt: message.createdAt,
     readBy: readBy ?? [],
+    attachments: (attachments ?? []).map((att) => ({
+      id: att.id,
+      originalName: att.originalName,
+      mimeType: att.mimeType,
+      sizeBytes: att.sizeBytes,
+      isImage: att.mimeType.startsWith('image/'),
+      url: `/api/chat/attachments/${att.id}`,
+    })),
   });
 }
 

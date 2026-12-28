@@ -27,6 +27,8 @@ const ALLOWED_TYPES: Record<string, { mime: string; isImage: boolean }> = {
   '.png': { mime: 'image/png', isImage: true },
   '.webp': { mime: 'image/webp', isImage: true },
   '.gif': { mime: 'image/gif', isImage: true },
+  '.heic': { mime: 'image/heic', isImage: true },
+  '.heif': { mime: 'image/heif', isImage: true },
   '.pdf': { mime: 'application/pdf', isImage: false },
   '.doc': { mime: 'application/msword', isImage: false },
   '.docx': {
@@ -67,18 +69,33 @@ export class AttachmentStorageService {
 
   validateAndStore(file: UploadedAttachmentFile): StoredEncryptedFile {
     if (!file || !file.buffer || file.size <= 0) {
-      throw new BadRequestException('File is required');
+      this.logger.warn('Rejected empty attachment upload');
+      throw new BadRequestException('Không tìm thấy tệp tải lên.');
     }
     if (file.size > MAX_FILE_SIZE_BYTES) {
-      throw new BadRequestException('File size must not exceed 15 MB');
+      const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
+      this.logger.warn(`Rejected oversized attachment: ${sizeMb} MB`);
+      throw new BadRequestException(
+        `Tệp/hình ảnh quá nặng (${sizeMb} MB). Giới hạn tối đa là 15 MB.`,
+      );
     }
 
     const original = (file.originalname || 'file').replace(/[\r\n]/g, ' ').trim();
     const ext = extname(original).toLowerCase();
-    const typeRule = ALLOWED_TYPES[ext];
+    let typeRule = ALLOWED_TYPES[ext];
+    // Fallback to MIME type if mobile browser strips the extension
+    if (!typeRule && file.mimetype) {
+      const entry = Object.values(ALLOWED_TYPES).find(
+        (rule) => rule.mime === file.mimetype.toLowerCase(),
+      );
+      if (entry) typeRule = entry;
+    }
     if (!typeRule) {
+      this.logger.warn(
+        `Rejected unsupported attachment: name="${original}" ext="${ext}" mime="${file.mimetype}"`,
+      );
       throw new BadRequestException(
-        'Unsupported file type. Allowed: JPG, PNG, WebP, GIF, PDF, DOC, DOCX, XLS, XLSX',
+        `Định dạng "${ext || file.mimetype || 'không xác định'}" chưa được hỗ trợ. Hỗ trợ: JPG, PNG, WebP, GIF, HEIC, PDF, Word, Excel.`,
       );
     }
 

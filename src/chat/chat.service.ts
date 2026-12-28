@@ -370,9 +370,7 @@ export class ChatService {
         ? `Tin nhắn mới từ ${sender.name}`
         : `${room.name} • ${sender.name}`;
       const body = content.length > 120 ? `${content.slice(0, 117)}...` : content;
-      const url = room.groupId
-        ? `/dashboard/groups/${room.groupId}`
-        : '/dashboard';
+      const url = `/chat?roomId=${encodeURIComponent(roomId)}`;
 
       await fetch(`${notifUrl}/notifications/push/send`, {
         method: 'POST',

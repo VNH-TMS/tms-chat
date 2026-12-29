@@ -11,14 +11,7 @@ Real-time messaging, encrypted file attachment, and voice message microservice f
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    CL["tms-client"] -->|"/socket.io + REST"| CH["tms-chat (:3050)\nNestJS + Socket.IO"]
-    RD["Redis 7 Pub/Sub"] -->|"group.member.*"| CH
-    CH --> DB[("PostgreSQL 16\ntms_chat")]
-    CH --> VOL[("Docker Volume\nAES-256-GCM Uploads")]
-    CH -->|"x-internal-secret"| NO["tms-notification (:3040)"]
-```
+![tms-chat Animated Architecture Flow](./docs/architecture-flow.svg)
 
 ## Core Capabilities
 

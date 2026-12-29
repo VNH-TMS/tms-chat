@@ -8,8 +8,8 @@ import {
 } from '@nestjs/websockets';
 import { Logger } from '@nestjs/common';
 import type { Server, Socket } from 'socket.io';
-import { ChatController } from './chat.controller';
-import { AuthenticatedUser, ChatService } from './chat.service';
+import { AuthenticatedUser, ChatService, ReadReceiptUser } from './chat.service';
+import { verifyChatSocketTicket } from './chat-ticket';
 
 interface JoinRoomPayload {
   roomId?: unknown;
@@ -18,6 +18,7 @@ interface JoinRoomPayload {
 interface SendMessagePayload {
   roomId?: unknown;
   content?: unknown;
+  mentionUserIds?: unknown;
 }
 
 interface TypingPayload {
@@ -25,10 +26,29 @@ interface TypingPayload {
   isTyping?: unknown;
 }
 
+interface MarkReadPayload {
+  roomId?: unknown;
+}
+
+const DEFAULT_CORS_ORIGINS = [
+  'http://localhost:3000',
+  'http://localhost:3001',
+  'http://localhost:3002',
+  'https://app.clound.io.vn',
+  'https://admin.clound.io.vn',
+];
+const CONFIGURED_CORS_ORIGINS = (process.env.CORS_ORIGIN ?? '')
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+
 @WebSocketGateway({
   namespace: '/chat',
   cors: {
-    origin: process.env.CORS_ORIGIN?.split(',').map((origin) => origin.trim()) ?? '*',
+    origin:
+      CONFIGURED_CORS_ORIGINS.length > 0
+        ? CONFIGURED_CORS_ORIGINS
+        : DEFAULT_CORS_ORIGINS,
     credentials: true,
   },
 })
@@ -38,14 +58,16 @@ export class ChatGateway implements OnGatewayConnection {
 
   private readonly logger = new Logger(ChatGateway.name);
 
-  constructor(private readonly chatService: ChatService) {}
+  constructor(
+    private readonly chatService: ChatService,
+  ) {}
 
   handleConnection(client: Socket) {
     const secret = process.env.CHAT_SOCKET_TICKET_SECRET;
     const ticket = client.handshake.auth?.ticket;
     const user =
       typeof secret === 'string' && secret.length >= 32
-        ? ChatController.verifySocketTicket(ticket, secret)
+        ? verifyChatSocketTicket(ticket, secret)
         : null;
 
     if (!user) {
@@ -86,6 +108,37 @@ export class ChatGateway implements OnGatewayConnection {
     return { ok: true, roomId };
   }
 
+  broadcastMessage(
+    message: Awaited<ReturnType<ChatService['createMessage']>>,
+  ): void {
+    this.server.to(this.roomName(message.roomId)).emit('chat:message', message);
+  }
+
+  /**
+   * Make every connected socket of the given users join a chat room channel
+   * (used when a direct room is created or reopened) and notify them.
+   */
+  attachUsersToRoom(roomId: string, userIds: string[]): void {
+    for (const userId of userIds) {
+      this.server.in(this.userRoom(userId)).socketsJoin(this.roomName(roomId));
+      this.server.to(this.userRoom(userId)).emit('chat:room-updated', { roomId });
+    }
+  }
+
+  broadcastReadReceipt(
+    roomId: string,
+    messageIds: string[],
+    reader: ReadReceiptUser,
+    affectedSenderIds: string[],
+  ): void {
+    // Emit to the room so all connected clients can update read receipts
+    this.server.to(this.roomName(roomId)).emit('chat:messages-read', {
+      roomId,
+      messageIds,
+      reader,
+    });
+  }
+
   @SubscribeMessage('chat:send-message')
   async sendMessage(
     @ConnectedSocket() client: Socket,
@@ -96,11 +149,17 @@ export class ChatGateway implements OnGatewayConnection {
     if (!user || !roomId) return { ok: false, error: 'Invalid request' };
 
     try {
-      const message = await this.chatService.createMessage(user.id, roomId, payload?.content);
-      this.server.to(this.roomName(roomId)).emit('chat:message', message);
+      const message = await this.chatService.createMessage(
+        user,
+        roomId,
+        payload?.content,
+        payload?.mentionUserIds,
+      );
+      this.broadcastMessage(message);
       return { ok: true, message };
     } catch (error) {
-      const reason = error instanceof Error ? error.message : 'Unable to send message';
+      const reason =
+        error instanceof Error ? error.message : 'Unable to send message';
       return { ok: false, error: reason };
     }
   }
@@ -125,6 +184,33 @@ export class ChatGateway implements OnGatewayConnection {
     });
   }
 
+  @SubscribeMessage('chat:mark-read')
+  async markRead(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() payload: MarkReadPayload,
+  ) {
+    const user = this.requireUser(client);
+    const roomId = this.roomIdFrom(payload);
+    if (!user || !roomId) return { ok: false, error: 'Invalid request' };
+
+    try {
+      const result = await this.chatService.markRoomAsRead(user, roomId);
+      if (result.markedMessageIds.length > 0) {
+        this.broadcastReadReceipt(
+          roomId,
+          result.markedMessageIds,
+          result.reader,
+          result.affectedSenderIds,
+        );
+      }
+      return { ok: true, markedCount: result.markedMessageIds.length };
+    } catch (error) {
+      const reason =
+        error instanceof Error ? error.message : 'Unable to mark as read';
+      return { ok: false, error: reason };
+    }
+  }
+
   private requireUser(client: Socket): AuthenticatedUser | null {
     const user = client.data.user as AuthenticatedUser | undefined;
     if (!user?.id || !user.name) {
@@ -134,7 +220,9 @@ export class ChatGateway implements OnGatewayConnection {
     return user;
   }
 
-  private roomIdFrom(payload: JoinRoomPayload | SendMessagePayload | TypingPayload): string | null {
+  private roomIdFrom(
+    payload: JoinRoomPayload | SendMessagePayload | TypingPayload | MarkReadPayload,
+  ): string | null {
     const roomId = payload?.roomId;
     return typeof roomId === 'string' && roomId.trim() ? roomId.trim() : null;
   }

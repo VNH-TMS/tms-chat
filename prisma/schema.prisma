@@ -35,7 +35,7 @@ model ChatRoom {
   members  ChatRoomMember[]
   messages ChatMessage[]
 
-  @@index([groupId], map: "idx_chat_rooms_group_id")
+  @@unique([groupId], map: "uq_chat_rooms_group_id")
   @@index([createdBy], map: "idx_chat_rooms_created_by")
   @@index([roomType], map: "idx_chat_rooms_room_type")
   @@index([createdAt(sort: Desc)], map: "idx_chat_rooms_created_at")
@@ -50,8 +50,9 @@ model ChatRoomMember {
   roomId   String    @map("room_id") @db.Uuid
   userId   String    @map("user_id") @db.Uuid // logical FK → tms-user
   role     String    @default("member") @db.VarChar(50) // 'admin' | 'member'
-  joinedAt DateTime  @default(now()) @map("joined_at")
-  leftAt   DateTime? @map("left_at") // NULL = active, timestamp = left
+  joinedAt   DateTime  @default(now()) @map("joined_at")
+  leftAt     DateTime? @map("left_at") // NULL = active, timestamp = left
+  mutedUntil DateTime? @map("muted_until") @db.Timestamptz(6)
 
   // Relations
   room ChatRoom @relation(fields: [roomId], references: [id], onDelete: Cascade)
@@ -69,6 +70,7 @@ model ChatMessage {
   id          String    @id @default(uuid()) @db.Uuid
   roomId      String    @map("room_id") @db.Uuid
   senderId    String    @map("sender_id") @db.Uuid // logical FK → tms-user
+  senderName  String?   @map("sender_name") @db.VarChar(255)
   content     String
   messageType String    @default("text") @map("message_type") @db.VarChar(50) // 'text' | 'file' | 'image'
   isEdited    Boolean   @default(false) @map("is_edited")
@@ -79,11 +81,53 @@ model ChatMessage {
   deletedAt DateTime? @map("deleted_at") // Soft delete
 
   // Relations
-  room ChatRoom @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  room        ChatRoom          @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  readBy      ChatMessageRead[]
+  attachments ChatAttachment[]
 
   @@index([roomId], map: "idx_chat_messages_room_id")
   @@index([senderId], map: "idx_chat_messages_sender_id")
   @@index([createdAt(sort: Desc)], map: "idx_chat_messages_created_at")
   @@index([roomId, createdAt(sort: Desc)], map: "idx_chat_messages_room_recent")
   @@map("chat_messages")
+}
+
+/// Encrypted file/image attachments linked to chat messages.
+/// Stored as AES-256-GCM ciphertext on disk; served strictly via authenticated room-member endpoint.
+model ChatAttachment {
+  id           String   @id @default(uuid()) @db.Uuid
+  messageId    String   @map("message_id") @db.Uuid
+  roomId       String   @map("room_id") @db.Uuid
+  uploadedBy   String   @map("uploaded_by") @db.Uuid
+  originalName String   @map("original_name") @db.VarChar(255)
+  mimeType     String   @map("mime_type") @db.VarChar(120)
+  sizeBytes    Int      @map("size_bytes")
+  storageKey   String   @unique @map("storage_key") @db.VarChar(255)
+  iv           String   @db.VarChar(32)
+  authTag      String   @map("auth_tag") @db.VarChar(32)
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  message ChatMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@index([messageId], map: "idx_chat_attachments_message_id")
+  @@index([roomId], map: "idx_chat_attachments_room_id")
+  @@map("chat_attachments")
+}
+
+/// Read receipts - tracks who has read which message
+/// Used to show "đã xem" status on sent messages
+model ChatMessageRead {
+  id        String   @id @default(uuid()) @db.Uuid
+  messageId String   @map("message_id") @db.Uuid
+  userId    String   @map("user_id") @db.Uuid   // logical FK → tms-user
+  userName  String   @map("user_name") @db.VarChar(255)
+  readAt    DateTime @default(now()) @map("read_at")
+
+  // Relations
+  message ChatMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@unique([messageId, userId], map: "uq_chat_message_read_message_user")
+  @@index([messageId], map: "idx_chat_message_read_message_id")
+  @@index([userId], map: "idx_chat_message_read_user_id")
+  @@map("chat_message_reads")
 }
